@@ -74,8 +74,12 @@ App.toolbar = (function () {
     fileInput.addEventListener('change', async () => {
       const f = fileInput.files[0];
       if (!f) return;
-      const thumb = await App.images.makeThumb(f);
-      store.setDraft({ image: f, thumb, imageName: f.name.replace(/\.[^.]+$/, '') });
+      // dataURL downscalées : miniature (liste) + image « pleine » (lightbox / sync).
+      const [thumb, image] = await Promise.all([
+        App.images.downscale(f, 240, 0.82),
+        App.images.downscale(f, 1280, 0.8),
+      ]);
+      store.setDraft({ image, thumb, imageName: f.name.replace(/\.[^.]+$/, '') });
       fileInput.value = '';
     });
 

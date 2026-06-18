@@ -249,6 +249,9 @@ window.App = window.App || {};
       onDeleteLabel,
     });
 
+    // Bouton compte / synchronisation dans la barre de titre.
+    App.account.mount(app.querySelector('.brand'));
+
     const main = document.createElement('main');
     main.className = 'content';
     filtersEl = document.createElement('div');
@@ -259,10 +262,21 @@ window.App = window.App || {};
     app.appendChild(main);
 
     store.subscribe(render);
+    // Données locales d'abord (instantané, marche hors-ligne)...
     await refreshTaxonomy();
     await reloadItems();
     render(store.state);
     U.icons();
+
+    // ...puis init auth + sync Supabase (pull/push si une session existe).
+    await App.auth.init();
+    App.sync.start({
+      // Quand un pull distant modifie le local, on recharge la liste.
+      onChange: async () => {
+        await refreshTaxonomy();
+        await reloadItems();
+      },
+    });
   }
 
   document.addEventListener('DOMContentLoaded', init);

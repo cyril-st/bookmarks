@@ -1,9 +1,12 @@
 window.App = window.App || {};
 
 App.images = (function () {
-  // Génère une miniature JPEG (Blob) pour l'affichage en liste.
-  function makeThumb(file, max) {
-    max = max || 240;
+  // Redimensionne une image et renvoie une dataURL (string) — stockée telle quelle
+  // dans IndexedDB ET Supabase (colonne text), et sérialisable en JSON (export/import).
+  // WebP par défaut (bonne compression) ; fallback JPEG si le navigateur ne le sait pas.
+  function downscale(file, max, quality) {
+    max = max || 1280;
+    quality = quality || 0.8;
     return new Promise((resolve) => {
       const img = new Image();
       const url = URL.createObjectURL(file);
@@ -16,11 +19,13 @@ App.images = (function () {
         canvas.height = h;
         canvas.getContext('2d').drawImage(img, 0, 0, w, h);
         URL.revokeObjectURL(url);
-        canvas.toBlob((b) => resolve(b || file), 'image/jpeg', 0.82);
+        let data = canvas.toDataURL('image/webp', quality);
+        if (data.indexOf('image/webp') === -1) data = canvas.toDataURL('image/jpeg', quality);
+        resolve(data);
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
-        resolve(file);
+        resolve(null);
       };
       img.src = url;
     });
@@ -28,13 +33,16 @@ App.images = (function () {
 
   // Cache des object-URLs par Blob (évite les fuites au re-render).
   const cache = new WeakMap();
-  function objectUrl(blob) {
-    if (!blob) return '';
-    if (cache.has(blob)) return cache.get(blob);
-    const u = URL.createObjectURL(blob);
-    cache.set(blob, u);
+  function objectUrl(src) {
+    if (!src) return '';
+    // dataURL (nouveau format image) : utilisable directement comme src.
+    if (typeof src === 'string') return src;
+    // Blob (ancien format encore possible en cache local) : object-URL mis en cache.
+    if (cache.has(src)) return cache.get(src);
+    const u = URL.createObjectURL(src);
+    cache.set(src, u);
     return u;
   }
 
-  return { makeThumb, objectUrl };
+  return { downscale, objectUrl };
 })();

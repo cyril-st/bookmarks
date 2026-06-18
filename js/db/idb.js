@@ -3,8 +3,9 @@ window.App = window.App || {};
 // Wrapper Promise minimal autour d'IndexedDB. Aucune dépendance.
 App.idb = (function () {
   const DB_NAME = 'bookmark-db';
-  const DB_VERSION = 1;
-  const STORES = ['items', 'categories', 'labels'];
+  // v2 : ajout du store `meta` (curseur de pull pour la sync Supabase).
+  const DB_VERSION = 2;
+  const STORES = ['items', 'categories', 'labels', 'meta'];
   let dbPromise = null;
 
   function open() {
@@ -63,6 +64,15 @@ App.idb = (function () {
             t.onerror = () => reject(t.error);
           })
       );
+    },
+    // Métadonnées de sync (curseur de pull, etc.), stockées dans le store `meta`.
+    getMeta(key) {
+      return store('meta', 'readonly')
+        .then((s) => p(s.get(key)))
+        .then((r) => (r ? r.value : undefined));
+    },
+    setMeta(key, value) {
+      return store('meta', 'readwrite').then((s) => p(s.put({ id: key, value })));
     },
   };
 })();

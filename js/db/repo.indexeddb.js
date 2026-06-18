@@ -13,7 +13,8 @@ App.repoIndexedDB = (function () {
   const items = {
     async list() {
       const all = await idb.getAll(ITEMS);
-      return all.sort((a, b) => (a.position || 0) - (b.position || 0));
+      // Les tombstones (deleted) restent en base pour propager la suppression, mais ne s'affichent pas.
+      return all.filter((i) => !i.deleted).sort((a, b) => (a.position || 0) - (b.position || 0));
     },
     get(id) {
       return idb.get(ITEMS, id);
@@ -37,58 +38,88 @@ App.repoIndexedDB = (function () {
         position: maxPos + 1,
         createdAt: now,
         updatedAt: now,
+        deleted: false,
+        dirty: true, // à pousser vers Supabase à la prochaine sync
         ...data,
       };
       await idb.put(ITEMS, item);
+      App.sync && App.sync.schedulePush();
       return item;
     },
     async update(id, patch) {
       const cur = await idb.get(ITEMS, id);
       if (!cur) return null;
-      const next = { ...cur, ...patch, updatedAt: Date.now() };
+      const next = { ...cur, ...patch, updatedAt: Date.now(), dirty: true };
       await idb.put(ITEMS, next);
+      App.sync && App.sync.schedulePush();
       return next;
     },
-    remove(id) {
-      return idb.delete(ITEMS, id);
+    // Soft-delete : on marque le tombstone au lieu de supprimer (sinon la suppression
+    // faite hors-ligne ne pourrait pas se propager aux autres appareils).
+    async remove(id) {
+      const cur = await idb.get(ITEMS, id);
+      if (!cur) return;
+      await idb.put(ITEMS, { ...cur, deleted: true, dirty: true, updatedAt: Date.now() });
+      App.sync && App.sync.schedulePush();
     },
   };
 
   const categories = {
     async list() {
       const all = await idb.getAll(CATS);
-      return all.sort((a, b) => a.name.localeCompare(b.name));
+      return all.filter((c) => !c.deleted).sort((a, b) => a.name.localeCompare(b.name));
     },
     async add({ name, color }) {
-      const c = { id: uid(), name, color, createdAt: Date.now() };
+      const now = Date.now();
+      const c = { id: uid(), name, color, createdAt: now, updatedAt: now, deleted: false, dirty: true };
       await idb.put(CATS, c);
+      App.sync && App.sync.schedulePush();
       return c;
     },
-    // Suppression : on détache la catégorie des items concernés (pas d'orphelins).
+    // Suppression (soft) : tombstone sur la catégorie + détachement des items concernés
+    // (pas d'orphelins). Les items modifiés deviennent dirty pour propager le détachement.
     async remove(id) {
-      await idb.delete(CATS, id);
+      const now = Date.now();
+      const cur = await idb.get(CATS, id);
+      if (cur) await idb.put(CATS, { ...cur, deleted: true, dirty: true, updatedAt: now });
       const all = await idb.getAll(ITEMS);
-      const affected = all.filter((i) => i.categoryId === id);
-      await Promise.all(affected.map((i) => idb.put(ITEMS, { ...i, categoryId: null })));
+      const affected = all.filter((i) => i.categoryId === id && !i.deleted);
+      await Promise.all(
+        affected.map((i) => idb.put(ITEMS, { ...i, categoryId: null, dirty: true, updatedAt: now }))
+      );
+      App.sync && App.sync.schedulePush();
     },
   };
 
   const labels = {
-    list() {
-      return idb.getAll(LABELS);
+    async list() {
+      const all = await idb.getAll(LABELS);
+      return all.filter((l) => !l.deleted);
     },
     async add({ name }) {
-      const l = { id: uid(), name, createdAt: Date.now() };
+      const now = Date.now();
+      const l = { id: uid(), name, createdAt: now, updatedAt: now, deleted: false, dirty: true };
       await idb.put(LABELS, l);
+      App.sync && App.sync.schedulePush();
       return l;
     },
     async remove(id) {
-      await idb.delete(LABELS, id);
+      const now = Date.now();
+      const cur = await idb.get(LABELS, id);
+      if (cur) await idb.put(LABELS, { ...cur, deleted: true, dirty: true, updatedAt: now });
       const all = await idb.getAll(ITEMS);
-      const affected = all.filter((i) => (i.labelIds || []).includes(id));
+      const affected = all.filter((i) => (i.labelIds || []).includes(id) && !i.deleted);
       await Promise.all(
-        affected.map((i) => idb.put(ITEMS, { ...i, labelIds: i.labelIds.filter((x) => x !== id) }))
+        affected.map((i) =>
+          idb.put(ITEMS, {
+            ...i,
+            labelIds: i.labelIds.filter((x) => x !== id),
+            dirty: true,
+            updatedAt: now,
+          })
+        )
       );
+      App.sync && App.sync.schedulePush();
     },
   };
 
