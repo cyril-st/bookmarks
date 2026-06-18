@@ -1,0 +1,56 @@
+#app {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 0 16px calc(80px + env(safe-area-inset-bottom));
+}
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  padding-top: 16px;
+  padding-bottom: 10px;
+  background: linear-gradient(var(--bg) 80%, rgba(245, 246, 248, 0));
+}
+
+.topbar-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.content {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+@media (max-width: 560px) {
+  #app {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .pill span {
+    display: none;
+  }
+  .pill {
+    padding: 9px 12px;
+  }
+  /* Valider passe sous le champ ; l'input et le bouton prennent toute la largeur.
+     align-items:stretch écrase le flex-start de components.css (sinon l'input
+     se dimensionne sur son contenu au lieu de s'étirer en mode colonne). */
+  .url-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .validate {
+    width: 100%;
+  }
+}
