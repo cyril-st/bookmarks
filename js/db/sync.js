@@ -6,6 +6,8 @@ window.App = window.App || {};
 // - PULL : on récupère ce qui a changé côté serveur depuis un curseur (store `meta`)
 //   et on fusionne localement (en respectant les éditions locales hors-ligne plus récentes).
 // L'app reste 100% utilisable hors-ligne : la sync ne tourne que connecté ET en ligne.
+// syncNow() RETOURNE l'issue du cycle : l'UI ne doit pas annoncer « Synchronisé »
+// quand rien n'est parti (le silence complet a masqué une panne de configuration).
 App.sync = (function () {
   const idb = App.idb;
 
@@ -15,10 +17,20 @@ App.sync = (function () {
     { store: 'items', remote: 'items' },
   ];
 
+  // Les lignes `items` portent des dataURL (images, icônes) : un upsert unique de tous
+  // les enregistrements dirty dépasserait vite la taille de requête acceptée.
+  const PUSH_BATCH = 50;
+  const PULL_PAGE = 200;
+  // Deux réveils rapprochés (visibilitychange + pageshow arrivent souvent dans le même
+  // tick) ne doivent déclencher qu'un seul cycle.
+  const RESUME_MIN_MS = 30000;
+
   let enabled = false; // session présente
   let running = false; // un cycle est en cours
   let pushTimer = null;
+  let lastSyncAt = 0;
   let onChange = null; // appelé quand des données distantes ont modifié le local (reload UI)
+  let onStatus = null; // appelé à chaque fin de cycle (remontée d'erreur à l'UI)
 
   const sbc = () => App.sb;
   const toIso = (ms) => new Date(ms || Date.now()).toISOString();
@@ -40,7 +52,9 @@ App.sync = (function () {
         title: r.title ?? null,
         description: r.description ?? null,
         note: r.note ?? null,
-        favicon: r.favicon ?? null,
+        // favicon peut désormais contenir une dataURL (icône mise en cache) : même
+        // garde que image/thumb, on n'envoie que des chaînes sérialisables.
+        favicon: isStr(r.favicon) ? r.favicon : null,
         // images : on ne synchronise que des dataURL (string) ; un éventuel Blob legacy
         // non sérialisable est ignoré (les images sont anecdotiques).
         image: isStr(r.image) ? r.image : null,
@@ -84,78 +98,115 @@ App.sync = (function () {
   }
 
   // --- PUSH ----------------------------------------------------------------
+  // Renvoie un message d'erreur, ou null si tout est parti.
   async function push() {
     const sb = sbc();
-    if (!enabled || !sb) return;
+    if (!enabled || !sb) return null;
+    let failure = null;
     for (const t of TABLES) {
       const dirty = (await idb.getAll(t.store)).filter((r) => r.dirty);
       if (!dirty.length) continue;
-      const rows = dirty.map((r) => localToRemote(t.store, r));
-      const { error } = await sb.from(t.remote).upsert(rows, { onConflict: 'id' });
-      if (error) {
-        console.warn('[sync] push ' + t.store + ' échec:', error.message);
-        continue; // on retentera plus tard : les records restent dirty
-      }
-      // Dé-flagge, sauf si l'enregistrement a été ré-édité entre-temps (updatedAt changé).
-      for (const r of dirty) {
-        const cur = await idb.get(t.store, r.id);
-        if (cur && cur.updatedAt === r.updatedAt) await idb.put(t.store, { ...cur, dirty: false });
+      for (let i = 0; i < dirty.length; i += PUSH_BATCH) {
+        const chunk = dirty.slice(i, i + PUSH_BATCH);
+        const rows = chunk.map((r) => localToRemote(t.store, r));
+        const { error } = await sb.from(t.remote).upsert(rows, { onConflict: 'id' });
+        if (error) {
+          console.warn('[sync] push ' + t.store + ' échec:', error.message);
+          failure = failure || error.message;
+          break; // lots suivants non tentés : ils restent dirty, on retentera
+        }
+        // Dé-flagge LOT PAR LOT (jamais globalement : un lot jamais envoyé doit garder
+        // son flag dirty), sauf si l'enregistrement a été ré-édité entre-temps.
+        for (const r of chunk) {
+          const cur = await idb.get(t.store, r.id);
+          if (cur && cur.updatedAt === r.updatedAt) {
+            await idb.put(t.store, { ...cur, dirty: false });
+          }
+        }
       }
     }
+    return failure;
   }
 
   // --- PULL ----------------------------------------------------------------
   async function pull() {
     const sb = sbc();
-    if (!enabled || !sb) return false;
+    if (!enabled || !sb) return { changed: false, error: null };
     let changed = false;
+    let failure = null;
     for (const t of TABLES) {
       const cursor = (await idb.getMeta('pull:' + t.store)) || '1970-01-01T00:00:00+00:00';
-      const { data, error } = await sb
-        .from(t.remote)
-        .select('*')
-        .gt('updated_at', cursor)
-        .order('updated_at', { ascending: true });
-      if (error) {
-        console.warn('[sync] pull ' + t.store + ' échec:', error.message);
-        continue;
-      }
-      if (!data || !data.length) continue;
       let maxMs = toMs(cursor);
       let maxRaw = cursor;
-      for (const row of data) {
-        const ms = toMs(row.updated_at);
-        if (ms > maxMs) {
-          maxMs = ms;
-          maxRaw = row.updated_at;
+      let complete = true;
+      // Pagination par offset (et non par curseur ré-avancé) : plusieurs lignes peuvent
+      // partager le même updated_at, une boucle sur `.gt(cursor)` ne terminerait pas.
+      // Tri sur (updated_at, id) : `updated_at` seul n'est pas un ordre TOTAL, et chaque
+      // page étant une requête indépendante, des ex æquo pourraient être renvoyés deux
+      // fois — ou sautés — d'une page à l'autre (cas courant : removeAll(), qui estampille
+      // tous les tombstones avec le même timestamp).
+      for (let from = 0; ; from += PULL_PAGE) {
+        const { data, error } = await sb
+          .from(t.remote)
+          .select('*')
+          .gt('updated_at', cursor)
+          .order('updated_at', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, from + PULL_PAGE - 1);
+        if (error) {
+          console.warn('[sync] pull ' + t.store + ' échec:', error.message);
+          failure = failure || error.message;
+          complete = false;
+          break;
         }
-        const incoming = remoteToLocal(t.store, row);
-        const local = await idb.get(t.store, row.id);
-        // Last-write-wins : ne pas écraser un enregistrement local plus récent
-        // (typiquement édité hors-ligne et pas encore poussé).
-        if (local && local.updatedAt > incoming.updatedAt) continue;
-        await idb.put(t.store, incoming);
-        changed = true;
+        if (!data || !data.length) break;
+        for (const row of data) {
+          const ms = toMs(row.updated_at);
+          if (ms > maxMs) {
+            maxMs = ms;
+            maxRaw = row.updated_at;
+          }
+          const incoming = remoteToLocal(t.store, row);
+          const local = await idb.get(t.store, row.id);
+          // Last-write-wins : ne pas écraser un enregistrement local plus récent
+          // (typiquement édité hors-ligne et pas encore poussé).
+          if (local && local.updatedAt > incoming.updatedAt) continue;
+          await idb.put(t.store, incoming);
+          changed = true;
+        }
+        if (data.length < PULL_PAGE) break;
       }
-      await idb.setMeta('pull:' + t.store, maxRaw);
+      // Curseur avancé UNIQUEMENT si toutes les pages ont été appliquées : avec le
+      // filtre strict `.gt(cursor)`, avancer après un échec partiel sauterait
+      // définitivement les lignes non récupérées qui partagent ce timestamp.
+      if (complete && maxRaw !== cursor) await idb.setMeta('pull:' + t.store, maxRaw);
     }
-    return changed;
+    return { changed, error: failure };
   }
 
   // --- Cycle complet -------------------------------------------------------
   async function syncNow() {
     const sb = sbc();
-    if (!enabled || !sb || running || !navigator.onLine) return;
+    if (!enabled || !sb) return { ok: false, skipped: 'inactive' };
+    if (!navigator.onLine) return { ok: false, skipped: 'offline' };
+    if (running) return { ok: false, skipped: 'busy' };
     running = true;
+    lastSyncAt = Date.now();
+    let res;
     try {
-      await push();
-      const changed = await pull();
-      if (changed && onChange) await onChange();
+      const pushErr = await push();
+      const pulled = await pull();
+      if (pulled.changed && onChange) await onChange();
+      const error = pushErr || pulled.error || null;
+      res = { ok: !error, error };
     } catch (e) {
       console.warn('[sync] cycle erreur:', e);
+      res = { ok: false, error: (e && e.message) || String(e) };
     } finally {
       running = false;
     }
+    if (onStatus) onStatus(res);
+    return res;
   }
 
   // Push différé après une mutation locale (regroupe les rafales d'écritures).
@@ -163,6 +214,27 @@ App.sync = (function () {
     if (!enabled) return;
     clearTimeout(pushTimer);
     pushTimer = setTimeout(syncNow, 800);
+  }
+
+  // Retour au premier plan. Sur mobile, rouvrir l'app depuis l'arrière-plan NE recharge
+  // pas la page : ni DOMContentLoaded, ni `online`, ni changement d'identité — donc
+  // aucun pull, et la liste reste figée sur l'état du dernier chargement.
+  function syncOnResume() {
+    if (!enabled) return;
+    const now = Date.now();
+    if (now - lastSyncAt < RESUME_MIN_MS) return;
+    lastSyncAt = now; // posé AVANT l'appel : visibilitychange et pageshow tombent
+    syncNow(); //        souvent dans le même tick, le second doit être ignoré.
+  }
+
+  function watchResume() {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') syncOnResume();
+    });
+    // Filet bfcache (retour arrière iOS) : aucun visibilitychange n'est émis.
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted) syncOnResume();
+    });
   }
 
   // Première sync après migration : marque tout le local existant comme dirty
@@ -184,7 +256,9 @@ App.sync = (function () {
 
   function start(opts) {
     onChange = (opts && opts.onChange) || onChange;
+    onStatus = (opts && opts.onStatus) || onStatus;
     window.addEventListener('online', syncNow);
+    watchResume();
     // S'active/désactive au fil de l'état d'authentification.
     App.auth.onChange((user) => {
       if (user) {

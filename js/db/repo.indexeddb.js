@@ -9,6 +9,7 @@ App.repoIndexedDB = (function () {
   const ITEMS = 'items';
   const CATS = 'categories';
   const LABELS = 'labels';
+  const ICONS = 'icons';
 
   const items = {
     async list() {
@@ -61,6 +62,18 @@ App.repoIndexedDB = (function () {
       if (!cur) return;
       await idb.put(ITEMS, { ...cur, deleted: true, dirty: true, updatedAt: Date.now() });
       App.sync && App.sync.schedulePush();
+    },
+    // Nettoyage complet : tombstone sur chaque item vivant (propage la suppression au
+    // cloud), puis une seule sync. Retourne le nombre d'items supprimés.
+    async removeAll() {
+      const now = Date.now();
+      const all = await idb.getAll(ITEMS);
+      const live = all.filter((i) => !i.deleted);
+      await Promise.all(
+        live.map((i) => idb.put(ITEMS, { ...i, deleted: true, dirty: true, updatedAt: now }))
+      );
+      App.sync && App.sync.schedulePush();
+      return live.length;
     },
   };
 
@@ -123,6 +136,19 @@ App.repoIndexedDB = (function () {
     },
   };
 
+  // Cache d'icônes : purement local, JAMAIS synchronisé (voir idb.js v3).
+  const icons = {
+    list() {
+      return idb.getAll(ICONS);
+    },
+    async put(id, data) {
+      await idb.put(ICONS, { id, data });
+    },
+    remove(id) {
+      return idb.delete(ICONS, id);
+    },
+  };
+
   async function exportAll() {
     const [i, c, l] = await Promise.all([
       idb.getAll(ITEMS),
@@ -138,5 +164,5 @@ App.repoIndexedDB = (function () {
     if (data.labels) await idb.bulkPut(LABELS, data.labels);
   }
 
-  return { items, categories, labels, exportAll, importAll };
+  return { items, categories, labels, icons, exportAll, importAll };
 })();

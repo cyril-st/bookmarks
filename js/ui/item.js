@@ -36,12 +36,24 @@ App.itemView = (function () {
       ic.appendChild(im);
       ic.classList.add('clickable');
       ic.addEventListener('click', () => onLightbox(item));
-    } else if (item.type === 'link' && item.favicon) {
+    } else if (
+      item.type === 'link' &&
+      (App.iconCache.get(item.id) || App.metadata.youtubeThumb(item.url) || item.favicon)
+    ) {
+      // Priorité à l'icône mise en cache (dataURL locale, aucune requête au rendu).
+      // Sinon : miniature YouTube distante, sinon favicon distant.
+      const cached = App.iconCache.get(item.id);
+      const yt = cached ? null : App.metadata.youtubeThumb(item.url);
       const im = document.createElement('img');
-      im.src = item.favicon;
+      im.src = cached || yt || item.favicon;
       im.alt = '';
       im.referrerPolicy = 'no-referrer';
       im.onerror = () => {
+        // Miniature distante KO -> favicon ; favicon KO -> icône lien générique.
+        if (yt && item.favicon && im.src !== item.favicon) {
+          im.src = item.favicon;
+          return;
+        }
         ic.innerHTML = '';
         const i = document.createElement('i');
         i.dataset.lucide = 'link';
@@ -58,7 +70,8 @@ App.itemView = (function () {
   }
 
   function createCard(item, ctx) {
-    const { categories, labels, onFilterCategory, onFilterLabel, onEdit, onLightbox } = ctx;
+    const { categories, labels, onFilterCategory, onFilterLabel, onEdit, onLightbox, onOpenNote } =
+      ctx;
     const cat = categories.find((c) => c.id === item.categoryId);
 
     const art = document.createElement('article');
@@ -81,13 +94,22 @@ App.itemView = (function () {
       title.addEventListener('click', () => window.open(item.url, '_blank', 'noopener'));
     } else if (item.type === 'image') {
       title.addEventListener('click', () => onLightbox(item));
+    } else if (item.type === 'note') {
+      // Pas de lien à ouvrir : le clic ouvre la note en lecture seule (popup).
+      title.classList.add('is-link');
+      title.addEventListener('click', () => onOpenNote(item));
     }
     body.appendChild(title);
 
     if (item.note && item.type !== 'note') {
       const n = document.createElement('p');
-      n.className = 'card-note';
-      n.textContent = item.note;
+      n.className = 'card-note clickable';
+      n.appendChild(U.linkify(item.note));
+      // Clic sur l'aperçu (hors lien inline) -> note complète en lecture seule.
+      n.addEventListener('click', (e) => {
+        if (e.target.closest('a')) return; // un lien inline garde son comportement
+        onOpenNote(item);
+      });
       body.appendChild(n);
     }
 

@@ -182,6 +182,47 @@ App.modals = (function () {
     });
   }
 
+  // -- Lecture seule d'une note (texte scrollable + catégorie/tags) -------
+  function openNote(item) {
+    const store = App.store;
+    const d = buildDialog('modal-note');
+    d.innerHTML =
+      '<div class="modal-head"><h3>Note</h3><button class="icon-btn" data-x><i data-lucide="x"></i></button></div>' +
+      '<div class="note-read"></div>' +
+      '<div class="note-meta"></div>';
+
+    // Texte : retours à la ligne préservés (CSS pre-wrap) + URLs cliquables.
+    d.querySelector('.note-read').appendChild(U.linkify(item.note || ''));
+
+    const metaEl = d.querySelector('.note-meta');
+    const cat = store.state.categories.find((c) => c.id === item.categoryId);
+    if (cat) {
+      const chip = document.createElement('span');
+      chip.className = 'chip chip-cat';
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      dot.style.background = cat.color;
+      const name = document.createElement('span');
+      name.textContent = cat.name;
+      chip.append(dot, name);
+      metaEl.appendChild(chip);
+    }
+    (item.labelIds || []).forEach((id) => {
+      const l = store.state.labels.find((x) => x.id === id);
+      if (!l) return;
+      const chip = document.createElement('span');
+      chip.className = 'chip chip-label';
+      chip.textContent = '#' + l.name;
+      metaEl.appendChild(chip);
+    });
+    if (!metaEl.children.length) metaEl.remove();
+
+    d.querySelector('[data-x]').onclick = () => d.close();
+    d.addEventListener('close', () => d.remove());
+    U.icons();
+    d.showModal();
+  }
+
   // -- Labels (multi-sélection + création) --------------------------------
   // Toute fermeture (Valider / x / Échap / backdrop) applique la sélection courante.
   function openLabels(selectedIds) {
@@ -405,7 +446,11 @@ App.modals = (function () {
         };
         patch.type = U.deriveType(patch);
         await repo.items.update(item.id, patch);
-        result = { saved: true };
+        // URL modifiée : l'icône en cache pointe encore sur l'ancien site. On la purge
+        // et on signale à l'appelant qu'il faut la recapturer.
+        const urlChanged = patch.url !== item.url;
+        if (urlChanged) await App.iconCache.remove(item.id);
+        result = { saved: true, urlChanged };
         d.close();
       };
       d.addEventListener('close', () => {
@@ -418,5 +463,5 @@ App.modals = (function () {
     });
   }
 
-  return { openConfirm, openPrompt, openAddCategory, openManualMeta, openLabels, openEdit };
+  return { openConfirm, openPrompt, openAddCategory, openManualMeta, openLabels, openEdit, openNote };
 })();

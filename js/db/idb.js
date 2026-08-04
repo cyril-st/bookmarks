@@ -4,8 +4,12 @@ window.App = window.App || {};
 App.idb = (function () {
   const DB_NAME = 'bookmark-db';
   // v2 : ajout du store `meta` (curseur de pull pour la sync Supabase).
-  const DB_VERSION = 2;
-  const STORES = ['items', 'categories', 'labels', 'meta'];
+  // v3 : ajout du store `icons` — cache LOCAL des favicons/miniatures en dataURL.
+  //      Volontairement hors des tables synchronisées : écrire une icône ne doit
+  //      jamais toucher updatedAt/dirty d'un item (sinon un push aveugle réécrirait
+  //      une ligne périmée par-dessus une version distante plus récente).
+  const DB_VERSION = 3;
+  const STORES = ['items', 'categories', 'labels', 'meta', 'icons'];
   let dbPromise = null;
 
   function open() {

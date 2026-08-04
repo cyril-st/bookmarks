@@ -72,10 +72,12 @@ App.account = (function () {
     sync.onclick = async () => {
       sync.disabled = true;
       sync.classList.add('loading');
-      await App.sync.syncNow();
+      const r = await App.sync.syncNow();
       sync.disabled = false;
       sync.classList.remove('loading');
-      U.toast('Synchronisé.');
+      // Ne jamais annoncer un succès sans en avoir la preuve : une erreur silencieuse
+      // (serveur injoignable, projet supprimé) laissait croire que tout était à jour.
+      U.toast(r && r.ok ? 'Synchronisé.' : syncError(r));
     };
 
     const out = document.createElement('button');
@@ -122,6 +124,21 @@ App.account = (function () {
       U.toast('Connecté.');
     });
     return form;
+  }
+
+  // Message d'échec de sync, en clair. Les données locales ne sont jamais en danger :
+  // l'app est local-first, seule la copie cloud est en retard.
+  function syncError(r) {
+    if (!r) return 'Synchronisation impossible.';
+    if (r.skipped === 'offline') return 'Hors ligne — synchronisation reportée.';
+    if (r.skipped === 'busy') return 'Synchronisation déjà en cours…';
+    if (r.skipped === 'inactive') return 'Non connecté — données locales uniquement.';
+    const m = r.error || '';
+    if (/failed to fetch|network|dns|name not resolved/i.test(m)) {
+      return 'Serveur injoignable — vérifie la configuration Supabase.';
+    }
+    if (/jwt|token|expired/i.test(m)) return 'Session expirée — reconnecte-toi.';
+    return 'Échec de synchronisation : ' + m;
   }
 
   function translate(msg) {

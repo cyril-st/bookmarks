@@ -83,11 +83,99 @@ window.App = window.App || {};
     if (r && (r.saved || r.deleted)) {
       await refreshTaxonomy();
       await reloadItems();
+      // L'URL a changé : l'icône du nouveau site doit être retéléchargée maintenant
+      // (le rendu ne déclenche aucune capture).
+      if (r.urlChanged) {
+        const fresh = store.state.items.find((x) => x.id === item.id);
+        if (fresh) cacheIcon(fresh).then((ok) => ok && store.emit());
+      }
     }
   }
 
   function onLightbox(item) {
     App.lightbox.open(item.image || item.thumb);
+  }
+
+  function onOpenNote(item) {
+    App.modals.openNote(item);
+  }
+
+  // Easter egg : 10 clics rapides sur le logo Bookmarks proposent de vider la base.
+  function setupSecretReset(brand) {
+    if (!brand) return;
+    let count = 0;
+    let timer = null;
+    brand.addEventListener('click', async (e) => {
+      if (e.target.closest('button')) return; // ignore recherche / compte
+      count += 1;
+      clearTimeout(timer);
+      timer = setTimeout(() => (count = 0), 1500); // la série doit rester rapide
+      if (count < 10) return;
+      count = 0;
+      clearTimeout(timer);
+      const ok = await App.modals.openConfirm(
+        'Voulez-vous supprimer l’intégralité des items et des liens ? Cette action est irréversible.',
+        { title: 'Tout supprimer', confirmLabel: 'Tout supprimer' }
+      );
+      if (!ok) return;
+      const n = await repo.items.removeAll();
+      await reloadItems();
+      U.toast(n ? n + ' élément(s) supprimé(s).' : 'Aucun élément à supprimer.');
+    });
+  }
+
+  // Une sync qui échoue en boucle n'était visible que dans la console. On prévient une
+  // seule fois par session : l'app reste utilisable, seule la copie cloud est en retard.
+  let syncWarned = false;
+  function reportSync(r) {
+    if (!r || r.ok || r.skipped) return;
+    if (syncWarned) return;
+    syncWarned = true;
+    U.toast('Synchronisation cloud en échec — données locales intactes.');
+  }
+
+  // --- Icônes mises en cache localement -----------------------------------
+  // Les favicons et miniatures étaient re-téléchargés à chaque affichage. On les
+  // télécharge UNE fois en dataURL, rangée dans le cache LOCAL (App.iconCache) et non
+  // dans l'item : écrire dans l'item bumperait updatedAt/dirty et un push aveugle
+  // pourrait écraser une version distante plus récente (voir js/iconcache.js).
+  function iconSourceFor(item) {
+    if (item.type !== 'link' || !item.url) return null;
+    return (
+      App.metadata.youtubeThumb(item.url) || item.favicon || App.metadata.faviconFor(item.url)
+    );
+  }
+
+  async function cacheIcon(item) {
+    if (!item || App.iconCache.has(item.id)) return false;
+    const src = iconSourceFor(item);
+    if (!src) return false;
+    const data = await App.images.fetchAsDataUrl(src, 96);
+    if (!data) return false; // échec -> on garde l'URL distante, rien n'est cassé
+    await App.iconCache.set(item.id, data);
+    return true;
+  }
+
+  // Rattrapage des items déjà en base : séquentiel, espacé et plafonné, pour ne pas
+  // déclencher une rafale de requêtes réseau au démarrage.
+  let backfilling = false;
+  async function backfillIcons() {
+    if (backfilling) return;
+    backfilling = true;
+    try {
+      const todo = store.state.items
+        .filter((it) => !App.iconCache.has(it.id) && iconSourceFor(it))
+        .slice(0, 40);
+      let changed = false;
+      for (const it of todo) {
+        if (await cacheIcon(it)) changed = true;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      // Rien n'a changé en base : un simple re-rendu suffit à afficher les icônes.
+      if (changed) store.emit();
+    } finally {
+      backfilling = false;
+    }
   }
 
   // Le champ de capture mélange texte et lien : on extrait le 1er lien (début/milieu/fin),
@@ -144,10 +232,12 @@ window.App = window.App || {};
       if (!data.title && note) data.title = note.split('\n')[0].slice(0, 90);
       data.type = U.deriveType(data);
 
-      await repo.items.add(data);
+      const created = await repo.items.add(data);
       store.resetDraft();
       App.toolbar.clearUrl();
       await reloadItems();
+      // Icône téléchargée en tâche de fond : n'allonge pas la validation.
+      if (created) cacheIcon(created).then((ok) => ok && store.emit());
     } finally {
       submitting = false;
     }
@@ -224,6 +314,7 @@ window.App = window.App || {};
       onFilterLabel,
       onEdit,
       onLightbox,
+      onOpenNote,
     };
     items.forEach((it, i) => {
       const card = App.itemView.createCard(it, ctx);
@@ -251,6 +342,7 @@ window.App = window.App || {};
 
     // Bouton compte / synchronisation dans la barre de titre.
     App.account.mount(app.querySelector('.brand'));
+    setupSecretReset(app.querySelector('.brand'));
 
     const main = document.createElement('main');
     main.className = 'content';
@@ -263,20 +355,33 @@ window.App = window.App || {};
 
     store.subscribe(render);
     // Données locales d'abord (instantané, marche hors-ligne)...
+    // Les icônes en cache sont chargées AVANT le premier rendu (buildIcon les lit
+    // de façon synchrone) pour éviter un flash d'icônes distantes.
+    await App.iconCache.load();
     await refreshTaxonomy();
     await reloadItems();
     render(store.state);
     U.icons();
 
     // ...puis init auth + sync Supabase (pull/push si une session existe).
-    await App.auth.init();
+    // try/catch : si l'init auth échoue, sync.start() DOIT quand même s'exécuter,
+    // sinon aucun déclencheur (réveil, retour en ligne) n'est câblé de la session.
+    try {
+      await App.auth.init();
+    } catch (e) {
+      console.warn('[auth] init échec:', e);
+    }
     App.sync.start({
       // Quand un pull distant modifie le local, on recharge la liste.
       onChange: async () => {
         await refreshTaxonomy();
         await reloadItems();
       },
+      onStatus: reportSync,
     });
+
+    // Rattrapage des icônes en tâche de fond, une fois l'UI affichée.
+    backfillIcons();
   }
 
   document.addEventListener('DOMContentLoaded', init);
